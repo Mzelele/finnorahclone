@@ -1,5 +1,6 @@
 import { getProductsCollection } from "@/lib/productsDb";
 import { connectDB } from "@/lib/mongodb";
+import { ObjectId } from "mongodb";
 import { NextRequest, NextResponse } from "next/server";
 
 export const runtime = "nodejs";
@@ -38,40 +39,55 @@ function parseImageUrls(raw: string | string[] | undefined): string[] {
     .filter(Boolean);
 }
 
+const SKIP_CATS = new Set(["uncategorized", "all products"]);
+const catCache = new Map<string, ObjectId>();
+const decodeEntities = (s: string) =>
+  s.replace(/&amp;/g, "&").replace(/&nbsp;/g, " ").replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/\s+/g, " ").trim();
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const slugifyCat = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+
+// "Smartphones > Samsung Phones|Smartphones": links every level of every path (most
+// specific first) and creates missing categories under the right parent.
 async function resolveCategoryIds(
   categoryString: string | string[] | undefined,
   db: import("mongodb").Db
-): Promise<string[]> {
+): Promise<ObjectId[]> {
   if (!categoryString) return [];
-  const names: string[] = [];
   const raw = Array.isArray(categoryString) ? categoryString.join("|") : String(categoryString);
-  // "Smartphones|Smartphones > Vilaon phones" — split by pipe, take leaf name after ">"
-  for (const part of raw.split("|")) {
-    const leaf = part.includes(">") ? part.split(">").pop()!.trim() : part.trim();
-    if (leaf) names.push(leaf);
-  }
-  if (!names.length) return [];
-  const ids: string[] = [];
   const col = db.collection("categories");
-  for (const name of names) {
-    const cat = await col.findOne({
-      $or: [
-        { name: { $regex: `^${name}$`, $options: "i" } },
-        { title: { $regex: `^${name}$`, $options: "i" } },
-        { slug: name.toLowerCase().replace(/\s+/g, "-") },
-      ],
-    });
-    if (cat) {
-      const id = cat._id.toString();
-      if (!ids.includes(id)) ids.push(id);
-    } else {
-      // Create the category so it's available immediately
-      const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
-      const result = await col.insertOne({ name, slug, title: name, createdAt: new Date() });
-      ids.push(result.insertedId.toString());
+  const depthOf = new Map<string, number>();
+  for (const part of decodeEntities(raw).split("|")) {
+    let path = part.split(">").map((s) => s.trim()).filter((s) => s && !SKIP_CATS.has(s.toLowerCase()));
+    path = path.filter((s, i) => i === 0 || s.toLowerCase() !== path[i - 1]!.toLowerCase());
+    let parentId: ObjectId | null = null;
+    let key = "";
+    for (let i = 0; i < path.length; i++) {
+      const name = path[i]!;
+      key += (i ? " > " : "") + name.toLowerCase();
+      let id = catCache.get(key);
+      if (!id) {
+        const existing = await col.findOne({
+          parent: parentId,
+          deletedAt: null,
+          $or: [name, name.replace(/&/g, "&amp;")].map((n) => ({ name: { $regex: `^${escapeRe(n)}$`, $options: "i" } })),
+        });
+        if (existing) {
+          id = existing._id as ObjectId;
+        } else {
+          let slug = slugifyCat(name) || "category";
+          if (i > 0 && (await col.findOne({ slug }, { projection: { _id: 1 } }))) slug = `${slugifyCat(path[i - 1]!)}-${slug}`;
+          const root = slug;
+          for (let n = 2; await col.findOne({ slug }, { projection: { _id: 1 } }); n++) slug = `${root}-${n}`;
+          const now = new Date();
+          id = (await col.insertOne({ name, slug, title: name, parent: parentId, createdAt: now, updatedAt: now })).insertedId;
+        }
+        catCache.set(key, id);
+      }
+      depthOf.set(id.toString(), i);
+      parentId = id;
     }
   }
-  return ids;
+  return [...depthOf.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => new ObjectId(id));
 }
 
 
@@ -134,6 +150,7 @@ export async function POST(req: NextRequest) {
   }
 
   let imported = 0, updated = 0, skipped = 0;
+  catCache.clear();
   const errors: { sku: string; message: string }[] = [];
 
   for (const product of products) {
@@ -153,13 +170,13 @@ export async function POST(req: NextRequest) {
       : product.images;
     const parsedImages = parseImageUrls(rawImageStr);
 
-    let resolvedCategories: string[] = [];
+    let resolvedCategories: ObjectId[] = [];
     try {
       const db = await connectDB();
       const rawCats = product["tax:product_cat"]
         || (Array.isArray(product.categories) ? product.categories.join("|") : product.categories);
       resolvedCategories = await resolveCategoryIds(rawCats, db);
-    } catch { /* skip */ }
+    } catch (err) { console.error("[import] category linking failed for", sku, err); }
 
     const enrichedProduct = {
       ...product,
@@ -179,6 +196,7 @@ export async function POST(req: NextRequest) {
     };
 
     try {
+      if (resolvedCategories.length === 0) delete enrichedProduct.categories; // never wipe existing links
       const result = await collection.updateOne(
         { sku },
         { $set: enrichedProduct, $setOnInsert: { createdAt: new Date() } },
