@@ -14,7 +14,7 @@ function mapCategory(doc: any): Collection {
     emoji: doc.emoji,
     image: doc.image,
     // include children if provided by aggregation
-    children: (doc.children || []).map((c: any) => ({ handle: c.slug || c._id?.toString?.(), title: c.name, path: c.slug ? `/product-category/${c.slug}` : `#` })),
+    children: (doc.children || []).filter((c: any) => !c.hideFromMenu).map((c: any) => ({ handle: c.slug || c._id?.toString?.(), title: c.name, path: c.slug ? `/product-category/${c.slug}` : `#` })),
   };
 }
 
@@ -34,7 +34,7 @@ async function getAllCategoriesFromDB() {
     },
   ]).toArray();
 
-      return docs.map(mapCategory);
+      return docs.filter((d: any) => !d.hideFromMenu).map(mapCategory);
 }
 
 export const getAllCategories = unstable_cache(
